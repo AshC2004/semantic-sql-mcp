@@ -1,0 +1,30 @@
+# Environment variables — never commit real credentials
+.env
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# macOS
+.DS_Store
+.DS_Store?
+._*
+
+# Lock files (regenerate locally with `uv sync`)
+uv.lock
+
+# Internal / archive
+Archive/
+Archive.zip
+
+# IDE
+.idea/
+.vscode/
+*.swp
