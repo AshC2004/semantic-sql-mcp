@@ -27,6 +27,7 @@ def require_admin(user=Depends(resolve_user)):
 
 
 @app.get("/me")
+@app.get("/verify")
 def me(user=Depends(resolve_user)):
     return {**user, "allowed_tables": db.allowed_tables(user)}
 

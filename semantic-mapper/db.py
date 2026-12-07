@@ -84,6 +84,8 @@ def untag_column(table: str, column: str, schema: str = "public"):
 
 
 def get_join_suggestions(from_table: str, to_table: str):
+    if from_table == to_table:
+        return []
     with engine().connect() as conn:
         rows = conn.execute(text("""
             SELECT
@@ -92,6 +94,7 @@ def get_join_suggestions(from_table: str, to_table: str):
                 b.column_name AS to_column
             FROM column_tags a
             JOIN column_tags b ON a.concept_id = b.concept_id
+                              AND a.schema_name = b.schema_name
             JOIN semantic_concepts sc ON sc.id = a.concept_id
             WHERE a.table_name = :from_table
               AND b.table_name = :to_table

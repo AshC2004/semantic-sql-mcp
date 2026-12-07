@@ -3,7 +3,7 @@ name = "mcp-server"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
-    "fastmcp",
+    "fastmcp>=2,<3",
     "sqlalchemy",
     "psycopg2-binary",
     "python-dotenv",

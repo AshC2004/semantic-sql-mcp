@@ -1,12 +1,36 @@
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import FastAPI, HTTPException, Query
+import json
+import os
+import urllib.error
+import urllib.request
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel
 import db
 
+AC_URL = os.environ.get("ACCESS_CONTROL_URL", "http://localhost:8001")
+
 app = FastAPI(title="Semantic Mapper", version="1.0.0")
 
+
+def require_auth(x_api_key: str | None = Header(default=None)):
+    if not x_api_key:
+        raise HTTPException(401, "Missing X-Api-Key header")
+    try:
+        req = urllib.request.Request(
+            f"{AC_URL}/verify",
+            headers={"X-Api-Key": x_api_key},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise HTTPException(e.code, "Invalid API key")
+        raise HTTPException(502, f"Access Control error: {e}")
+    except Exception as e:
+        raise HTTPException(503, f"Access Control service unreachable at {AC_URL}: {e}")
 
 @app.on_event("startup")
 def startup():
@@ -53,12 +77,12 @@ class TagRequest(BaseModel):
 
 
 @app.post("/columns/{table}/{column}/tag", status_code=201)
-def tag(table: str, column: str, body: TagRequest):
+def tag(table: str, column: str, body: TagRequest, user=Depends(require_auth)):
     db.tag_column(table, column, body.concept, body.schema_name)
     return {"tagged": f"{body.schema_name}.{table}.{column}", "concept": body.concept}
 
 
 @app.delete("/columns/{table}/{column}/tag")
-def untag(table: str, column: str, schema_name: str = "public"):
+def untag(table: str, column: str, schema_name: str = "public", user=Depends(require_auth)):
     db.untag_column(table, column, schema_name)
     return {"untagged": f"{schema_name}.{table}.{column}"}
