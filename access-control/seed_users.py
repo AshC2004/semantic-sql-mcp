@@ -21,14 +21,15 @@ USERS = [
 
 def main():
     db.setup()
-    print(f"\n{'Username':<16} {'Name':<22} {'Team':<12} {'Role':<10} API Key")
-    print("-" * 90)
+    print(f"\n{'Username':<16} {'Name':<22} {'Team':<12} {'Role':<10} API Key (printed once — SHA-256 hash stored)")
+    print("-" * 105)
 
     for username, full_name, team, role in USERS:
         key = db.create_user(username, full_name, team, role)
         print(f"{username:<16} {full_name:<22} {team:<12} {role:<10} {key}")
 
-    print("\nDone. Copy the API key for the user you want to test as into .env as MCP_USER_API_KEY.")
+    print("\nDone. Save these keys now — only SHA-256 hashes are stored in PostgreSQL.")
+    print("Copy the API key for the user you want to test as into mcp-server/.env as MCP_USER_API_KEY.")
 
 
 if __name__ == "__main__":

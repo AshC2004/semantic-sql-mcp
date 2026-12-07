@@ -15,7 +15,21 @@ _BLOCKED_FUNCS = {
     "pg_read_file", "pg_read_binary_file",
     "pg_ls_dir", "lo_export", "lo_import",
     "pg_sleep", "copy",
+    "set_config", "current_setting", "dblink",
+    "pg_terminate_backend", "query_to_xml", "pg_stat_file",
 }
+
+_INTERNAL_TABLES = {
+    "ac_users",
+    "query_cache",
+    "query_audit_log",
+    "async_tasks",
+    "column_tags",
+}
+
+
+class SQLAccessError(ValueError, PermissionError):
+    """Raised when a query violates SQL safety or table access controls."""
 
 _CACHE_TTL = 300  # seconds
 
@@ -32,14 +46,40 @@ def _engine_():
     return _engine
 
 
-def _validate_sql(sql: str) -> None:
+def _in_scope_ctes(table_node: exp.Table) -> set[str]:
+    names = set()
+    ancestors = set()
+    curr = table_node.parent
+    while curr is not None:
+        ancestors.add(id(curr))
+        curr = curr.parent
+    curr = table_node.parent
+    while curr is not None:
+        with_clause = curr.args.get("with_")
+        if isinstance(with_clause, exp.With):
+            for cte in with_clause.expressions:
+                if id(cte) in ancestors and not with_clause.args.get("recursive"):
+                    continue
+                if cte.alias_or_name:
+                    names.add(cte.alias_or_name.lower())
+        curr = curr.parent
+    return names
+
+
+def _validate_sql(sql: str, allowed_tables: list[str] | set[str] | None = None) -> None:
+    if not sql or not sql.strip():
+        raise ValueError("Empty or unparseable SQL")
+
     try:
-        statements = sqlglot.parse(sql, dialect="postgres")
+        statements = [s for s in sqlglot.parse(sql, dialect="postgres") if s is not None]
     except sqlglot.errors.ParseError as e:
         raise ValueError(f"SQL parse error: {e}")
 
-    if not statements or statements[0] is None:
+    if not statements:
         raise ValueError("Empty or unparseable SQL")
+
+    if len(statements) > 1:
+        raise ValueError("Multiple SQL statements are not allowed")
 
     root = statements[0]
 
@@ -49,15 +89,38 @@ def _validate_sql(sql: str) -> None:
             f"Only SELECT queries are allowed. Got: {type(root).__name__}"
         )
 
-    # Walk every node in the AST and check for blocked function names
+    # Walk every node in the AST and reject DML anywhere (including inside CTEs) and blocked functions
     for node in root.walk():
+        if isinstance(node, (exp.Delete, exp.Insert, exp.Update, exp.Merge)):
+            raise ValueError(
+                f"Mutating statements are not allowed inside queries: {type(node).__name__}"
+            )
         if isinstance(node, (exp.Anonymous, exp.Func)):
-            fname = (node.name or "").lower()
+            fname = (node.name or node.sql_name() or "").lower()
             if fname in _BLOCKED_FUNCS:
                 raise ValueError(
                     f"Blocked function in query: '{fname}'. "
                     f"Prohibited: {', '.join(sorted(_BLOCKED_FUNCS))}"
                 )
+
+    for cte in root.find_all(exp.CTE):
+        cname = (cte.alias_or_name or "").lower()
+        if cname in _INTERNAL_TABLES:
+            raise SQLAccessError(f"Access to internal table '{cname}' is denied")
+
+    allowed_set = {t.lower() for t in allowed_tables} if allowed_tables is not None else None
+    for table_node in root.find_all(exp.Table):
+        tname = (table_node.name or "").lower()
+        if not tname:
+            continue
+        if tname in _INTERNAL_TABLES:
+            raise SQLAccessError(f"Access to internal table '{tname}' is denied")
+        if not table_node.db and tname in _in_scope_ctes(table_node):
+            continue
+        if allowed_set is not None and tname not in allowed_set:
+            raise SQLAccessError(
+                f"Table '{tname}' is not accessible. Allowed tables: {sorted(allowed_set)}"
+            )
 
 
 def _set_session_ctx(conn, user_ctx: dict):
@@ -113,8 +176,9 @@ def _cache_set(conn, key: str, sql: str, result: dict) -> None:
 def run_query(sql: str, limit: int = 100, user_ctx: dict = None, use_cache: bool = True) -> dict:
     stripped = sql.strip().rstrip(";")
 
-    # 1. validate
-    _validate_sql(stripped)
+    # 1. validate SQL and table access
+    allowed = user_ctx.get("allowed_tables") if user_ctx else None
+    _validate_sql(stripped, allowed_tables=allowed)
 
     # 2. cache check
     cache_k = _cache_key(stripped, user_ctx)
@@ -175,7 +239,8 @@ def run_query_async(sql: str, limit: int = 100, user_ctx: dict = None) -> str:
     psycopg2 releases the GIL during execute(), so threading works correctly here.
     """
     stripped = sql.strip().rstrip(";")
-    _validate_sql(stripped)  # fail-fast before spawning the thread
+    allowed = user_ctx.get("allowed_tables") if user_ctx else None
+    _validate_sql(stripped, allowed_tables=allowed)  # fail-fast before spawning the thread
 
     task_id = str(uuid.uuid4())
 
@@ -232,17 +297,20 @@ def run_query_async(sql: str, limit: int = 100, user_ctx: dict = None) -> str:
     return task_id
 
 
-def get_task_result(task_id: str) -> dict:
+def get_task_result(task_id: str, user_name: str = None) -> dict:
+    if isinstance(user_name, dict):
+        user_name = user_name.get("full_name")
+    owner = user_name if user_name is not None else "dev"
     with _engine_().connect() as conn:
         row = conn.execute(
             text("""
                 SELECT status, result_json, error_msg, duration_ms, created_at, completed_at
-                FROM async_tasks WHERE task_id = :tid
+                FROM async_tasks WHERE task_id = :tid AND user_name = :uname
             """),
-            {"tid": task_id},
+            {"tid": task_id, "uname": owner},
         ).fetchone()
     if not row:
-        raise ValueError(f"Task '{task_id}' not found")
+        raise ValueError(f"Task '{task_id}' not found for user '{owner}'")
     status, result_json, error_msg, duration_ms, created_at, completed_at = row
     out = {"task_id": task_id, "status": status, "created_at": str(created_at)}
     if status == "done":
@@ -327,11 +395,14 @@ def get_columns(table_name: str, schema: str = "public") -> list[dict]:
 
 
 def get_explain(sql: str, analyze: bool = False, user_ctx: dict = None) -> list[dict]:
+    stripped = sql.strip().rstrip(";")
+    allowed = user_ctx.get("allowed_tables") if user_ctx else None
+    _validate_sql(stripped, allowed_tables=allowed)
     prefix = "EXPLAIN (FORMAT JSON, ANALYZE)" if analyze else "EXPLAIN (FORMAT JSON)"
     with _engine_().connect() as conn:
         if user_ctx:
             _set_session_ctx(conn, user_ctx)
-        result = conn.execute(text(f"{prefix} {sql}"))
+        result = conn.execute(text(f"{prefix} {stripped}"))
         plan   = result.fetchone()[0]
     return plan
 

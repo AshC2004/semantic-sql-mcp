@@ -1,3 +1,4 @@
+import hashlib
 import os
 import secrets
 from sqlalchemy import create_engine, text
@@ -40,11 +41,16 @@ def setup():
         conn.commit()
 
 
-def get_user_by_key(api_key: str):
+def _hash_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def get_user_by_key(raw_key: str):
+    key_hash = _hash_key(raw_key)
     with engine().connect() as conn:
         row = conn.execute(text(
-            "SELECT id, username, full_name, team, role FROM ac_users WHERE api_key = :k"
-        ), {"k": api_key}).fetchone()
+            "SELECT id, username, full_name, team, role FROM ac_users WHERE api_key = :key_hash"
+        ), {"key_hash": key_hash}).fetchone()
     if not row:
         return None
     return {"id": row[0], "username": row[1], "full_name": row[2], "team": row[3], "role": row[4]}
@@ -70,15 +76,16 @@ def get_all_users():
 
 def create_user(username: str, full_name: str, team: str, role: str) -> str:
     key = secrets.token_hex(32)
+    key_hash = _hash_key(key)
     with engine().connect() as conn:
         conn.execute(text("""
             INSERT INTO ac_users (username, full_name, team, role, api_key)
-            VALUES (:username, :full_name, :team, :role, :key)
+            VALUES (:username, :full_name, :team, :role, :key_hash)
             ON CONFLICT (username) DO UPDATE
                 SET full_name = EXCLUDED.full_name,
                     team      = EXCLUDED.team,
                     role      = EXCLUDED.role,
                     api_key   = EXCLUDED.api_key
-        """), {"username": username, "full_name": full_name, "team": team, "role": role, "key": key})
+        """), {"username": username, "full_name": full_name, "team": team, "role": role, "key_hash": key_hash})
         conn.commit()
     return key

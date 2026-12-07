@@ -111,14 +111,15 @@ The application layer blocks it before the query reaches the database. RLS would
 |------------|-----------------|-----------|-----------|
 | root       | Root Admin      | admin     | admin     |
 | alice_d    | Alice Donovan   | sales     | director  |
-| charlie_m  | Charlie Moss    | sales     | manager   |
-| grace_l    | Grace Lin       | sales     | analyst   |
-| diana_k    | Diana Kim       | marketing | manager   |
-| henry_b    | Henry Brooks    | marketing | analyst   |
 | bob_r      | Bob Reyes       | finance   | director  |
+| charlie_m  | Charlie Moss    | sales     | manager   |
+| diana_k    | Diana Kim       | marketing | manager   |
+| eve_p      | Eve Patel       | finance   | manager   |
+| frank_o    | Frank Osei      | support   | manager   |
+| grace_l    | Grace Lin       | sales     | analyst   |
+| henry_b    | Henry Brooks    | marketing | analyst   |
 | iris_n     | Iris Nguyen     | finance   | analyst   |
 | jack_t     | Jack Torres     | support   | analyst   |
-
 To switch users: edit `mcp-server/.env`, update `MCP_USER_API_KEY`, restart the MCP client.
 
 ---

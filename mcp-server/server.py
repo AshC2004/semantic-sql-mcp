@@ -10,21 +10,37 @@ import db
 SEMANTIC_URL = os.environ.get("SEMANTIC_MAPPER_URL", "http://localhost:8000")
 AC_URL = os.environ.get("ACCESS_CONTROL_URL", "http://localhost:8001")
 API_KEY = os.environ.get("MCP_USER_API_KEY", "")
+DEV_MODE = os.environ.get("MCP_DEV_MODE", "") == "1"
 
 mcp = FastMCP("sql-explorer")
 
 _user_cache = None
 
 
+class AuthConfigError(RuntimeError, PermissionError, ValueError):
+    """Raised when MCP_USER_API_KEY is missing without MCP_DEV_MODE=1."""
+
+
+def _quote_ident(ident: str) -> str:
+    return '"' + str(ident).replace('"', '""') + '"'
+
+
 def _get_user():
     global _user_cache
-    if not API_KEY:
-        return None  # no key set → dev mode, no restrictions
+    api_key = (API_KEY or os.environ.get("MCP_USER_API_KEY", "")).strip()
+    dev_mode = DEV_MODE or os.environ.get("MCP_DEV_MODE", "").strip() == "1"
+    if not api_key:
+        if dev_mode:
+            return None  # explicit MCP_DEV_MODE=1 opt-in
+        raise AuthConfigError(
+            "MCP_USER_API_KEY is not set. Set MCP_USER_API_KEY in .env or set "
+            "MCP_DEV_MODE=1 to explicitly enable unauthenticated dev mode."
+        )
     if _user_cache is None:
         try:
             req = urllib.request.Request(
                 f"{AC_URL}/me",
-                headers={"X-Api-Key": API_KEY},
+                headers={"X-Api-Key": api_key},
             )
             with urllib.request.urlopen(req, timeout=5) as resp:
                 _user_cache = json.loads(resp.read())
@@ -51,7 +67,11 @@ def whoami() -> dict:
     """Return the current user's identity, role, team, and accessible tables."""
     user = _get_user()
     if not user:
-        return {"mode": "dev", "note": "No MCP_USER_API_KEY set, access control is off"}
+        return {
+            "mode": "dev",
+            "warning": "WARNING: Authentication and access control are DISABLED (MCP_DEV_MODE=1). Do not use in production.",
+            "note": "WARNING: No MCP_USER_API_KEY set (MCP_DEV_MODE=1); access control is off",
+        }
     return user
 
 
@@ -159,18 +179,19 @@ def compare_metric(concept: str) -> dict:
 
     results = []
     for mapping in cols:
-        table  = mapping["table"]
-        column = mapping["column"]
+        table   = mapping["table"]
+        column  = mapping["column"]
+        q_table = _quote_ident(table)
+        q_col   = _quote_ident(column)
         try:
             agg = db.run_query(
                 f"SELECT COUNT(*) AS row_count, "
-                f"ROUND(SUM({column})::numeric, 2) AS total, "
-                f"ROUND(AVG({column})::numeric, 2) AS average "
-                f"FROM {table}",
+                f"ROUND(SUM({q_col})::numeric, 2) AS total, "
+                f"ROUND(AVG({q_col})::numeric, 2) AS average "
+                f"FROM {q_table}",
                 limit=1,
                 user_ctx=user,
             )
-            row = agg["rows"][0] if agg["rows"] else {}
             results.append({
                 "table":       table,
                 "column_name": column,
@@ -243,7 +264,9 @@ def get_task_result(task_id: str) -> dict:
     Status values: pending → running → done | error.
     When status is 'done', the result field contains columns, rows, and row_count.
     """
-    return db.get_task_result(task_id)
+    user = _get_user()
+    user_name = user["full_name"] if user else "dev"
+    return db.get_task_result(task_id, user_name=user_name)
 
 
 if __name__ == "__main__":

@@ -23,10 +23,10 @@ This stack solves that with a concept registry — tag columns with semantic con
                        ▼
 ┌─────────────────────────────────────────────────────┐
 │                  mcp-server/                         │
-│  FastMCP — 13 tools: query, explain, suggest_join,  │
+│  FastMCP — 16 tools: query, explain, suggest_join,  │
 │  compare_metric, query_async, cache_stats, ...       │
-│  • _guard(): app-layer access check                  │
-│  • _validate_sql(): AST-based SQL allowlist          │
+│  • _guard() + AST table check: app-layer access      │
+│  • _validate_sql(): AST-based SQL validator          │
 │  • _set_session_ctx(): stamps RLS identity           │
 └───────────┬─────────────────────┬────────────────────┘
             │ HTTP                │ HTTP
@@ -35,8 +35,8 @@ This stack solves that with a concept registry — tag columns with semantic con
 │  access-control/  │  │       semantic-mapper/        │
 │  FastAPI :8001    │  │       FastAPI :8000            │
 │                   │  │                               │
-│  API key → user   │  │  concept registry             │
-│  identity + role  │  │  column tagging               │
+│  SHA-256 key →    │  │  concept registry             │
+│  identity + role  │  │  authenticated column tagging │
 │  + allowed tables │  │  JOIN path discovery          │
 └───────────────────┘  └──────────────────────────────┘
             │                     │
@@ -45,10 +45,12 @@ This stack solves that with a concept registry — tag columns with semantic con
         ┌──────────────────────────┐
         │      PostgreSQL          │
         │  Row-Level Security on   │
-        │  all 4 business tables   │
-        │  + query_cache           │
-        │  + query_audit_log       │
-        │  + async_tasks           │
+        │  the 4 business tables   │
+        │  Internal system tables: │
+        │    ac_users, column_tags │
+        │    query_cache,          │
+        │    query_audit_log,      │
+        │    async_tasks           │
         └──────────────────────────┘
 ```
 
@@ -57,28 +59,29 @@ This stack solves that with a concept registry — tag columns with semantic con
 ## Key Features
 
 ### Role-Based Access Control
-- API key authentication via the Access Control service
+- API key authentication via the Access Control service; keys are stored as SHA-256 hashes (`sha256(api_key)`) and printed only once at creation
 - Four roles: `analyst`, `manager`, `director`, `admin`
 - Team-scoped table access: sales team can't query marketing tables
-- `_guard()` blocks unauthorized table access before queries reach the database
+- `_guard()` and `_validate_sql()` enforce `allowed_tables` across all tools (`query`, `query_async`, `explain`, `describe_table`, `table_info`, `suggest_join`) and hard-deny internal tables (`ac_users`, `query_cache`, `query_audit_log`, `async_tasks`, `column_tags`) regardless of role
+- Dev mode requires an explicit `MCP_DEV_MODE=1` environment variable opt-in (an empty `MCP_USER_API_KEY` alone is rejected), and `whoami()` emits a loud warning when authentication is disabled
 
 ### PostgreSQL Row-Level Security
-- RLS policies on every business table
+- RLS policies (`ENABLE` + `FORCE ROW LEVEL SECURITY`) on the 4 business tables (`sales_pipeline`, `marketing_campaigns`, `finance_budget`, `support_tickets`)
 - Session variables (`app.user_role`, `app.user_team`, `app.user_name`) set per query
 - Analysts see only their own rows; managers see their team; directors see all
 - Transaction-local variables prevent session state leakage between connections
 
 ### Semantic Column Mapper
 - Central registry of 6 semantic concepts: `customer`, `date`, `geography`, `money`, `person`, `product`
-- Tag any column with a concept via REST API — no schema migration needed
-- `GET /join-path?from_table=X&to_table=Y` returns every valid JOIN condition between two tables
+- Tag or untag any column with a concept via authenticated REST API (`X-Api-Key` verified against Access Control) — no schema migration needed
+- `GET /join-path?from_table=X&to_table=Y` returns shared-concept JOIN conditions between two distinct tables in the same schema
 - Self-join on `column_tags` makes the discovery query a single SQL statement
 
 ### SQL Safety
-- AST-based validation via `sqlglot` before every query
-- Only `SELECT` and CTEs (`WITH`) allowed — DDL, DML, and function calls blocked
-- Blocklist catches schema-qualified and case-variant function names that string matching misses
-
+- AST-based validation via `sqlglot` before every `query`, `query_async`, and `explain` call
+- Only single-statement `SELECT` and read-only CTEs (`WITH`) allowed — DDL, top-level DML, and data-modifying CTEs (`DELETE`, `INSERT`, `UPDATE`, `MERGE` anywhere in the AST) are rejected
+- 13-function AST denylist (`pg_read_file`, `pg_read_binary_file`, `pg_ls_dir`, `lo_export`, `lo_import`, `pg_sleep`, `copy`, `set_config`, `current_setting`, `dblink`, `pg_terminate_backend`, `query_to_xml`, `pg_stat_file`) catches schema-qualified (`pg_catalog.*`) and case-variant function names that string matching misses
+- Every table reference across main queries, CTEs, JOINs, and subqueries is checked against the user's `allowed_tables`, and internal tables are unconditionally blocked
 ### Query Infrastructure
 - Result cache in Postgres (`query_cache` table) — keyed by normalized SQL + user identity, so RLS context is baked into the cache key
 - Full audit log (`query_audit_log`) — every query stamped with user, team, row count, duration
@@ -92,15 +95,15 @@ This stack solves that with a concept registry — tag columns with semantic con
 ```
 MCP_Project/
 ├── mcp-server/
-│   ├── server.py          # FastMCP server — all 13 tool definitions
+│   ├── server.py          # FastMCP server — all 16 tool definitions
 │   ├── db.py              # SQLAlchemy layer: validate, cache, RLS, audit
 │   ├── pyproject.toml
 │   └── .env.example
 │
 ├── access-control/
-│   ├── main.py            # FastAPI: /me, /check, /users
-│   ├── db.py              # User store, API key lookup, table permission logic
-│   ├── seed_users.py      # Seeds 9 demo users with generated API keys
+│   ├── main.py            # FastAPI: /me, /verify, /check, /users
+│   ├── db.py              # User store, SHA-256 API key lookup, table permission logic
+│   ├── seed_users.py      # Seeds 11 demo users with generated API keys
 │   ├── pyproject.toml
 │   └── .env.example
 │
@@ -179,18 +182,23 @@ uv run python migrate_rls.py
 uv run python patch_analyst_rows.py  # sets rep_name for RLS filtering
 ```
 
-### 6. Get your API keys
+### 6. Capture your API keys
+
+API keys are printed once when `seed_users.py` (or `POST /users`) runs and stored as SHA-256 digests in `ac_users.api_key`.
 
 ```bash
-# Get the admin key first — it's printed during seed_users.py
-# Then list all users:
+# List all users (metadata only — plaintext keys are never stored):
 curl -s http://localhost:8001/users -H "X-Api-Key: <admin_key>"
+```
+
+**Migrating an existing database from plaintext API keys:**
+```sql
+UPDATE ac_users SET api_key = encode(sha256(api_key::bytea), 'hex');
 ```
 
 ### 7. Configure the MCP server
 
-Set `MCP_USER_API_KEY` in `mcp-server/.env` to the API key for the user you want to run as. Point your MCP client at `mcp-server/server.py`.
-
+Set `MCP_USER_API_KEY` in `mcp-server/.env` to the API key for the user you want to run as. Point your MCP client at `mcp-server/server.py`. (For local development without authentication, you must explicitly set `MCP_DEV_MODE=1`; `whoami()` will warn loudly that access control is disabled.)
 ---
 
 ## Demo Flow
@@ -259,6 +267,7 @@ curl -X POST http://localhost:8001/users \
 **Add a new semantic concept:**
 ```bash
 curl -X POST http://localhost:8000/columns/my_table/my_column/tag \
+  -H "X-Api-Key: <api_key>" \
   -H "Content-Type: application/json" \
   -d '{"concept": "revenue"}'
 ```
