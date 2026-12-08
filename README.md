@@ -1,5 +1,7 @@
 # MCP Enterprise Stack
 
+[![tests](https://github.com/AshC2004/semantic-sql-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/AshC2004/semantic-sql-mcp/actions/workflows/tests.yml)
+
 A three-microservice system that exposes a PostgreSQL data warehouse through the Model Context Protocol (MCP). Built to demonstrate enterprise-grade SQL access control, semantic column mapping, and query safety in a realistic multi-team data environment.
 
 ---
